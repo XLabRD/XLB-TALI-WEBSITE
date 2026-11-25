@@ -792,7 +792,7 @@ async function inventory(env, cors) {
   const sold = await claimedCount(env);
   return json(resolveInventory(env, sold), 200, {
     ...cors,
-    // Short, and the webhook busts the KV cache on every sale anyway.
+    // Short, and the webhook busts the count cache on every sale anyway.
     'Cache-Control': 'public, max-age=30',
   });
 }

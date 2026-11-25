@@ -24,47 +24,51 @@
 // working while counting silently stops.
 //
 // ---------------------------------------------------------------------------
-// Why events are appended rather than incremented
+// Where events go
 //
-// The obvious design — read a counter, add one, write it back — is broken on
-// KV, and not subtly. KV has no compare-and-swap, so concurrent requests all
-// read the same value and all write back the same value+1. Measured against
-// the deployed worker: ten simultaneous hits recorded TWO. Sequential traffic
-// counted fine, which is exactly what makes it a trap — the numbers look right
-// in testing and collapse during the traffic spike you actually care about.
+// Each event is one Workers Analytics Engine data point. Not KV, which this
+// used to be: KV has no atomic increment (ten simultaneous hits once recorded
+// TWO), so every event had to be its own key — one KV write per page view,
+// and the free plan allows 1,000 writes a day across the whole namespace.
+// Together with the old KV inventory cache that tripped Cloudflare's usage
+// warning. Analytics Engine is built for exactly this: writes are
+// fire-and-forget, need no await, can't race, and the free plan takes 100k a
+// day. It keeps ~3 months, which covers the page's 90-day maximum.
 //
-// So nothing is ever incremented. Each event appends its own uniquely-named
-// key, which cannot collide with anything, and counting is `list()` over the
-// day's prefix. Exact by construction, at the cost of a rollup: the daily cron
-// folds each closed day into a compact month map so a 90-day read stays a
-// handful of KV gets instead of a walk over every event ever written.
+// The day is stamped at write time in the shop's timezone (blob2), so
+// grouping by day is a plain GROUP BY rather than timezone maths in SQL.
+// Counts use SUM(_sample_interval): if Analytics Engine ever samples a burst,
+// that sum still estimates the true count.
+//
+// Reading goes through the SQL API, which needs CF_ACCOUNT_ID (a var) and
+// CF_API_TOKEN (a secret with Account Analytics: Read). The daily cron still
+// folds closed days into KV month maps + lifetime totals — a few writes a
+// day — so history outlives Analytics Engine's retention and a /stats view
+// only queries the last few unfolded days.
 //
 // Storage shape:
-//   stats:e:<metric>:<date>:<uuid>  one per event, TTL 8 days (the raw log)
-//   stats:<metric>:<YYYY-MM>        rolled-up { date: count }, TTL 400 days
-//   stats:t:<metric>                { n, since, last } lifetime, rolled daily
-//
-// One write per event. On the Workers free plan that means the KV daily write
-// quota (1,000) is also the daily counting ceiling — noted in the README,
-// because the failure mode is silently stopping, not visibly breaking.
+//   Analytics Engine dataset (default tali_stats): blob1 metric, blob2 day
+//   KV stats:<metric>:<YYYY-MM>   rolled-up { date: count }, TTL 400 days
+//   KV stats:t:<metric>           { n, since, last } lifetime, rolled daily
+//   KV stats:e:<metric>:<date>:…  LEGACY per-event keys, see LEGACY_UNTIL
 // ---------------------------------------------------------------------------
 
 const TZ = 'America/Mexico_City';
-const EVENT_TTL = 8 * 86400;
 const MONTH_TTL = 400 * 86400;
 const MAX_DAYS = 90;
 const DEFAULT_DAYS = 14;
 // How many closed days the cron re-folds each run. Re-counting is idempotent,
 // so this is pure slack: the counts survive two consecutive failed crons.
 const ROLLUP_DAYS = 3;
-// Ceiling on list() pages per day per metric. 10k events in one day is far
-// past anything this site will see; if it ever happens the count is reported
-// as capped rather than quietly truncated.
+// Before the switch to Analytics Engine, events were KV keys with an 8-day
+// TTL. Days up to this date may still hold some, so they are counted too and
+// added (no overlap: nothing writes them any more). After it, all have
+// expired — delete this constant and countLegacy() then.
+const LEGACY_UNTIL = '2026-12-04';
 const LIST_PAGES = 10;
 
 const METRICS = { v: 'views', c: 'clicks' };
 
-const eventPrefix = (metric, day) => `stats:e:${metric}:${day}:`;
 const monthKey = (metric, month) => `stats:${metric}:${month}`;
 const totalKey = (metric) => `stats:t:${metric}`;
 
@@ -87,9 +91,10 @@ function lastDays(end, n) {
 
 const read = async (env, key) => JSON.parse((await env.ORDERS.get(key)) || '{}');
 
-/** Exact count of one day's events for one metric, straight from the log. */
-async function countEvents(env, metric, day) {
-  const prefix = eventPrefix(metric, day);
+/** Legacy KV event count for one day — see LEGACY_UNTIL. */
+async function countLegacy(env, metric, day) {
+  if (day > LEGACY_UNTIL || !env.ORDERS) return { n: 0, capped: false };
+  const prefix = `stats:e:${metric}:${day}:`;
   let cursor;
   let n = 0;
   for (let page = 0; page < LIST_PAGES; page++) {
@@ -102,17 +107,77 @@ async function countEvents(env, metric, day) {
 }
 
 /**
- * Count one event: append a key nothing else can be named. No read, no
- * increment, nothing to race. Never delays the response it rides along with,
- * and never fails it either — a counter is not worth losing a checkout over.
+ * Exact-as-possible counts for `days` (YYYY-MM-DD, any order), every metric:
+ * one SQL query, plus the legacy KV lists while those keys can still exist.
+ * Returns { counts: { code: { day: n } }, capped }. Throws when the SQL API
+ * isn't configured or fails — callers must not mistake "couldn't read" for
+ * "zero", or the rollup would write zeros over real days.
+ */
+async function countDays(env, days) {
+  if (!env.CF_ACCOUNT_ID || !env.CF_API_TOKEN) {
+    throw new Error('stats: CF_ACCOUNT_ID / CF_API_TOKEN not set');
+  }
+  const sorted = [...days].sort();
+  const first = sorted[0];
+  const last = sorted[sorted.length - 1];
+  // Values are interpolated, so accept only what we generated ourselves.
+  if (![first, last].every((d) => /^\d{4}-\d{2}-\d{2}$/.test(d))) {
+    throw new Error('stats: bad day');
+  }
+  const dataset = (env.STATS_DATASET || 'tali_stats').replace(/[^a-z0-9_]/gi, '');
+  // Pad the timestamp window by a day either side of the local dates; blob2
+  // does the exact filtering, the timestamp just keeps the scan small.
+  const span = Math.round((Date.parse(last) - Date.parse(first)) / 86400000) + 2;
+  const sql = `SELECT blob1 AS metric, blob2 AS day, SUM(_sample_interval) AS n
+    FROM ${dataset}
+    WHERE timestamp > NOW() - INTERVAL '${span + 1}' DAY
+      AND blob2 >= '${first}' AND blob2 <= '${last}'
+    GROUP BY metric, day`;
+
+  const res = await fetch(
+    `https://api.cloudflare.com/client/v4/accounts/${env.CF_ACCOUNT_ID}/analytics_engine/sql`,
+    { method: 'POST', headers: { Authorization: `Bearer ${env.CF_API_TOKEN}` }, body: sql }
+  );
+  if (!res.ok) {
+    throw new Error(`stats: analytics query ${res.status}: ${(await res.text()).slice(0, 200)}`);
+  }
+  const { data = [] } = await res.json();
+
+  const counts = {};
+  for (const code of Object.keys(METRICS)) {
+    counts[code] = Object.fromEntries(days.map((d) => [d, 0]));
+  }
+  for (const row of data) {
+    if (counts[row.metric] && row.day in counts[row.metric]) {
+      counts[row.metric][row.day] = Math.round(Number(row.n) || 0);
+    }
+  }
+
+  let capped = false;
+  await Promise.all(
+    Object.keys(METRICS).flatMap((code) =>
+      days.map(async (day) => {
+        const legacy = await countLegacy(env, code, day);
+        counts[code][day] += legacy.n;
+        capped = capped || legacy.capped;
+      })
+    )
+  );
+  return { counts, capped };
+}
+
+/**
+ * Count one event. Synchronous and fire-and-forget — writeDataPoint doesn't
+ * return a promise, so it never delays the response it rides along with, and
+ * it never fails it either: a counter is not worth losing a checkout over.
  */
 export function record(env, ctx, metric) {
-  if (!env.ORDERS || !METRICS[metric]) return;
-  const key = `${eventPrefix(metric, today())}${crypto.randomUUID()}`;
-  const done = env.ORDERS
-    .put(key, '', { expirationTtl: EVENT_TTL })
-    .catch((err) => console.error(`stats: counting ${metric} failed:`, err.message));
-  if (ctx?.waitUntil) ctx.waitUntil(done);
+  if (!env.STATS || !METRICS[metric]) return;
+  try {
+    env.STATS.writeDataPoint({ blobs: [metric, today()], indexes: [metric] });
+  } catch (err) {
+    console.error(`stats: counting ${metric} failed:`, err.message);
+  }
 }
 
 /**
@@ -131,26 +196,27 @@ export function fromSite(request, env) {
 
 /**
  * Fold closed days into their month map and advance the lifetime totals.
- * Runs on the daily cron — a single writer, so the increment that is unsafe
- * in the request path is safe here. Idempotent: day counts are assigned, not
- * added, and the lifetime key remembers the last day it consumed.
+ * Runs on the daily cron — a single writer, so read-modify-write is safe
+ * here. Idempotent: day counts are assigned, not added, and the lifetime key
+ * remembers the last day it consumed. If the counts can't be read, it throws
+ * before writing anything.
  */
 export async function rollup(env) {
   if (!env.ORDERS) return { rolled: 0 };
   const end = today();
   // Every day in the window except today, which is still accumulating.
   const closed = lastDays(end, ROLLUP_DAYS + 1).slice(0, -1);
+  const { counts } = await countDays(env, closed);
   let rolled = 0;
 
   for (const code of Object.keys(METRICS)) {
     const months = new Map();
     for (const day of closed) {
-      const { n } = await countEvents(env, code, day);
       const month = day.slice(0, 7);
       if (!months.has(month)) months.set(month, await read(env, monthKey(code, month)));
       // Assigned, never added — re-running the cron must not double a day.
       // A day with no events is recorded as 0 so it reads as measured.
-      months.get(month)[day] = n;
+      months.get(month)[day] = counts[code][day];
       rolled++;
     }
     for (const [month, map] of months) {
@@ -187,36 +253,35 @@ export async function readStats(env, days) {
   const rollupFloor = lastDays(end, ROLLUP_DAYS + 1)[0];
   const codes = Object.keys(METRICS);
 
-  const perMetric = await Promise.all(
+  const stored = await Promise.all(
     codes.map(async (code) => {
       const [parts, total] = await Promise.all([
         Promise.all(months.map((m) => read(env, monthKey(code, m)))),
         read(env, totalKey(code)),
       ]);
-      const map = Object.assign({}, ...parts);
-
-      // Today is always counted live; so is any recent day the cron hasn't
-      // folded yet. Bounded to the rollup window, so this stays a few lists.
-      const live = dates.filter(
-        (d) => d === end || (d >= rollupFloor && map[d] === undefined)
-      );
-      let capped = false;
-      let pending = 0;
-      await Promise.all(
-        live.map(async (day) => {
-          const res = await countEvents(env, code, day);
-          map[day] = res.n;
-          capped = capped || res.capped;
-          // Days the lifetime key hasn't consumed yet, so the headline figure
-          // includes today instead of lagging a day behind.
-          if (!total.last || day > total.last) pending += res.n;
-        })
-      );
-      return { code, map, capped, lifetime: (Number(total.n) || 0) + pending, total };
+      return { code, map: Object.assign({}, ...parts), total };
     })
   );
 
-  const out = { days: [], total: {}, since: null, capped: false };
+  // Today is always counted live; so is any recent day the cron hasn't
+  // folded yet (for either metric). One query covers them all.
+  const live = dates.filter(
+    (d) => d === end || (d >= rollupFloor && stored.some(({ map }) => map[d] === undefined))
+  );
+  const { counts, capped } = await countDays(env, live);
+
+  const perMetric = stored.map(({ code, map, total }) => {
+    let pending = 0;
+    for (const day of live) {
+      map[day] = counts[code][day];
+      // Days the lifetime key hasn't consumed yet, so the headline figure
+      // includes today instead of lagging a day behind.
+      if (!total.last || day > total.last) pending += counts[code][day];
+    }
+    return { code, map, lifetime: (Number(total.n) || 0) + pending, total };
+  });
+
+  const out = { days: [], total: {}, since: null, capped };
   out.days = dates.map((date) => {
     const row = { date };
     perMetric.forEach(({ code, map }) => {
@@ -224,9 +289,8 @@ export async function readStats(env, days) {
     });
     return row;
   });
-  perMetric.forEach(({ code, lifetime, capped, total }) => {
+  perMetric.forEach(({ code, lifetime, total }) => {
     out.total[METRICS[code]] = lifetime;
-    out.capped = out.capped || capped;
     // The earliest stamp across metrics; before the first rollup there is no
     // stamp yet, so fall back to the oldest day in view that saw anything.
     const seen =

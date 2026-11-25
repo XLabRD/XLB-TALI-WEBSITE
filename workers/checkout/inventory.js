@@ -13,8 +13,16 @@
 
 import { countClaimedOrders } from './notion.js';
 
-const CACHE_KEY = 'inv:count';
-const CACHE_TTL = 60;
+const CACHE_MS = 60_000;
+
+// The cache lives in isolate memory, not KV. It used to be a KV key with a
+// 60s TTL — which, with a visitor every minute or so, rewrote itself up to
+// ~1,440 times a day and alone blew the free plan's 1,000-writes/day KV quota.
+// The Cache API would be the textbook home, but it is a no-op on *.workers.dev,
+// which is where this worker lives. Memory costs nothing: each isolate keeps
+// its own copy for 60s, so Notion sees at most one read per isolate per
+// minute — a handful at this site's traffic.
+let cached = null; // { count, at }
 
 const num = (v, fallback) => {
   const n = Number(v);
@@ -22,26 +30,25 @@ const num = (v, fallback) => {
 };
 
 /**
- * Claimed-unit count, cached briefly in KV. The cache exists because
+ * Claimed-unit count, cached briefly in memory. The cache exists because
  * /inventory is hit on every page load while Notion is rate-limited and slow;
  * 60s of staleness is harmless for a display value, and the cap check calls
  * with `fresh` to bypass it.
  */
 export async function claimedCount(env, { fresh = false } = {}) {
-  if (!fresh && env.ORDERS) {
-    const hit = await env.ORDERS.get(CACHE_KEY);
-    if (hit !== null) return Number(hit);
-  }
+  if (!fresh && cached && Date.now() - cached.at < CACHE_MS) return cached.count;
   const count = await countClaimedOrders(env);
-  if (env.ORDERS) {
-    await env.ORDERS.put(CACHE_KEY, String(count), { expirationTtl: CACHE_TTL });
-  }
+  cached = { count, at: Date.now() };
   return count;
 }
 
-/** Drop the cached count so the next read reflects a just-placed order. */
-export async function invalidateCount(env) {
-  if (env.ORDERS) await env.ORDERS.delete(CACHE_KEY);
+/**
+ * Drop the cached count so the next read reflects a just-placed order. Only
+ * this isolate's copy — others catch up within 60s. That's fine for the
+ * pricing card's display; the cap check never reads the cache.
+ */
+export async function invalidateCount() {
+  cached = null;
 }
 
 /**

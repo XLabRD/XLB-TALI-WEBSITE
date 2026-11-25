@@ -44,8 +44,22 @@ NOTION_DATABASE_ID = "3aa573dfb66a8042b266e6d6e64d211b"
 # Internal notifications (new order / abandoned cart). Empty = no staff emails.
 STAFF_EMAIL = "xlab@protexa.mx"
 
-# Duplicate-email guard for /notion-webhook, the 60s inventory-count cache,
-# and the traffic counters behind /stats (DEC-29).
+# Traffic counters behind /stats (DEC-29) are read back through the
+# Analytics Engine SQL API, which needs the account ID (not a secret — it is in
+# every dashboard URL) and an API token with Account Analytics: Read, set as
+#   npx wrangler secret put CF_API_TOKEN
+CF_ACCOUNT_ID = "797b64b3bbd5f2779c73e05605ad0065"
+STATS_DATASET = "tali_stats"
+
+# One data point per page view / Buy-now press (DEC-29). Not KV: one KV write
+# per view hit the free plan's 1,000-writes/day cap. See stats.js.
+[[analytics_engine_datasets]]
+binding = "STATS"
+dataset = "tali_stats"
+
+# Duplicate-email guard for /notion-webhook, FX last-run, and the daily
+# /stats rollups (DEC-29). Keep per-request writes out of here — the free
+# plan allows 1,000 KV writes a day.
 [[kv_namespaces]]
 binding = "ORDERS"
 id = "b075e56a1deb413daba059fdc523fef6"

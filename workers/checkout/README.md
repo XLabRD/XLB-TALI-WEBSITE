@@ -172,7 +172,7 @@ the Notion row at purchase and nothing recomputes them, so the date promised on
 | `Wave` | Select | options exactly: `Wave 1`, `Wave 2`, `Signature` |
 
 The count is Notion rows with Status `Received` or `Shipped` — `Canceled` and
-`Abandoned` release the unit — cached 60s in KV and busted on each sale.
+`Abandoned` release the unit — cached 60s in worker memory (not KV — see inventory.js) and busted on each sale.
 
 The cap is enforced in `createSession`, not just by disabling the button: a
 stale tab or a direct call would otherwise sell unit 101. It **fails open** if
@@ -261,13 +261,16 @@ hasn't arrived by end of day.
 The site is static and carries no analytics script, so this worker is the only
 place that sees traffic — and it already sees all of it: every page load calls
 `/inventory` for the wave line, and every Buy-now press calls
-`/create-checkout-session`. Both routes bump a KV counter as a side effect, so
+`/create-checkout-session`. Both routes record an Analytics Engine data point as a side effect, so
 counting costs no extra request and no beacon.
 
-Set the key that unlocks the figures, once:
+Set the key that unlocks the figures, and a Cloudflare API token the worker
+uses to read the counts back (dashboard → My Profile → API Tokens → Create
+custom token, permission **Account → Account Analytics → Read**), once:
 
 ```bash
 openssl rand -hex 24 | tee /dev/tty | npx wrangler secret put STATS_KEY
+npx wrangler secret put CF_API_TOKEN
 npx wrangler deploy
 ```
 
@@ -290,19 +293,22 @@ refused press still registers — the intent was real. `orders` is Notion's
 claimed count, the same figure the cap trusts, and it is all-time rather than
 windowed. Only calls carrying an allowed `Origin` are counted.
 
-**Nothing is ever incremented.** KV has no compare-and-swap, so a
-read-add-write counter loses concurrent hits — measured against this worker,
-ten simultaneous requests recorded two. Each event instead appends its own
-uniquely-named key, which cannot collide, and counting is a `list()` over the
-day's prefix. The daily cron then folds each closed day into a compact month
-map (assigned, not added, so re-running is safe) and advances the lifetime
-total; today is always counted live, so the page is never a day behind.
+**Where the counts live.** Each event is one Workers Analytics Engine data
+point (dataset `tali_stats`, binding `STATS`), stamped with its Mexico City
+day. Writes are fire-and-forget and can't race, and the free plan takes 100k a
+day. This replaced one-KV-key-per-event, which together with the old KV
+inventory cache blew the free plan's **1,000 KV writes/day** and triggered
+Cloudflare's upgrade warning — keep per-request writes out of KV.
 
-That makes one KV write per event, which on the Workers **free plan** means the
-1,000-writes-per-day quota is also the counting ceiling — past it, counting
-stops silently while the site keeps working. Check the plan before trusting a
-big day. Reads are cached by KV for up to 60s, so a refresh can lag by about a
-minute; the numbers settle on their own.
+`/stats` reads today and any unfolded recent days with one SQL API query
+(`CF_ACCOUNT_ID` var + `CF_API_TOKEN` secret). The daily cron folds closed
+days into KV month maps (assigned, not added, so re-running is safe) and
+advances the lifetime total — about 4 KV writes a day — so history outlives
+Analytics Engine's ~3-month retention. If the token is missing or the query
+fails, `/stats` errors and the rollup skips rather than writing zeros.
+
+Pre-switch events (KV keys `stats:e:…`, 8-day TTL) are still counted until
+`LEGACY_UNTIL` in `stats.js` (2026-12-04); remove that path after.
 
 ## Going live
 
