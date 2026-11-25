@@ -62,6 +62,7 @@ Notion → customer gets the shipped/canceled email; Stripe refunds/disputes
 | `Label` | URL | set by the worker — print-ready shipping label (`/label` route, key-gated) |
 | `Order #` | Text | Stripe's receipt number (e.g. `1911-2504`) — the human order number, captured at creation or backfilled when the label is first opened |
 | `Kit` | Text | this row's kit within the order **and** the order's size, e.g. `2/3` = kit 2 of 3 — **one row per kit** (DEC-36). Abandoned rows leave it empty |
+| `Discount code` | Text | set by the worker — the promotion code the buyer used, e.g. `LAUNCH15` (DEC-37). Empty when none. Optional: rows still save without the column |
 
 Order identity comes from Stripe (author's call, 2026-07-27): `Order #` holds
 the human receipt number shown on Stripe receipts and printed on the label;
@@ -309,6 +310,27 @@ fails, `/stats` errors and the rollup skips rather than writing zeros.
 
 Pre-switch events (KV keys `stats:e:…`, 8-day TTL) are still counted until
 `LEGACY_UNTIL` in `stats.js` (2026-12-04); remove that path after.
+
+## Discount codes (DEC-37)
+
+Checkout shows Stripe's own **Add promotion code** field (the worker sets
+`allow_promotion_codes`). Everything else happens in the **Stripe Dashboard**,
+with no deploy:
+
+1. **Product catalog → Coupons → + New**: type **Percentage**, e.g. 15%,
+   duration **Once**. Percent only: a fixed-amount coupon has no peso value
+   unless one is added, so MXN buyers couldn't use it.
+2. On the coupon, add a **promotion code**: the word people type, e.g.
+   `LAUNCH15` (case doesn't matter). One coupon can carry several codes (one
+   per ad) so Notion shows which ad each order came from.
+   Leave **First-time order only** and **Limit to one per customer** OFF.
+   Codes are meant to be reusable.
+3. **Expire**: set an expiry date on the promotion code. **Turn off**: switch
+   the promotion code to inactive. Both take effect immediately.
+
+The code used lands in Notion `Discount code` and in the staff email. Amounts
+are already the discounted charge. The Payment Link fallback has its own
+"Allow promotion codes" setting in Stripe.
 
 ## Going live
 

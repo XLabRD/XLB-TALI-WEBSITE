@@ -208,6 +208,8 @@ export async function sendStaffEmail(env, kind, order, notionUrl) {
     order.address && `Dirección: ${order.address}`,
     `Cantidad: ${order.quantity || 1} kit${many(order) ? 's' : ''}`,
     `Monto: ${order.amount}`,
+    // DEC-37 — which ad or campaign brought it in, and what it cost us.
+    order.discount && `Código de descuento: ${order.discount.code} (−${order.discount.saved})`,
   ].filter(Boolean);
   const html = `<div style="font-family:${SANS};font-size:15px;line-height:1.6;color:${C.text};max-width:520px;margin:0 auto;padding:24px;">
 <p style="margin:0 0 14px;">${intro}</p>

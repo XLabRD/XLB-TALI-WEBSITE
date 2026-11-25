@@ -68,7 +68,24 @@ export async function countClaimed(env) {
   return { kits, orders: orders.size };
 }
 
-export function createOrderPage(env, o) {
+/**
+ * One order row. The "Discount code" column (DEC-37) is newer than the
+ * database: if Notion says the property doesn't exist, the row is retried
+ * without it — a missing column must cost the label, never the order row.
+ */
+export async function createOrderPage(env, o) {
+  if (!o.discount?.code) return createOrderPageRaw(env, o, {});
+  const extra = { 'Discount code': text(o.discount.code) };
+  try {
+    return await createOrderPageRaw(env, o, extra);
+  } catch (err) {
+    if (!/Discount code/i.test(err.message)) throw err;
+    console.error('notion: no "Discount code" column — row saved without it:', o.discount.code);
+    return createOrderPageRaw(env, o, {});
+  }
+}
+
+function createOrderPageRaw(env, o, extra) {
   return notionRequest(env, 'POST', '/pages', {
     parent: { database_id: env.NOTION_DATABASE_ID },
     properties: {
@@ -109,6 +126,7 @@ export function createOrderPage(env, o) {
       Label: { url: o.labelUrl || null },
       // Abandoned checkouts never paid — omit the date instead of nulling it.
       ...(o.paidAt ? { 'Paid at': { date: { start: o.paidAt } } } : {}),
+      ...extra,
     },
   });
 }

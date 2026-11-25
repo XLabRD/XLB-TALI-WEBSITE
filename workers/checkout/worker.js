@@ -89,6 +89,31 @@ async function stripeRequest(env, method, path, params) {
   return data;
 }
 
+/**
+ * The promotion code a session used (DEC-37), as the text the buyer typed
+ * plus the amount it took off, e.g. { code: 'LAUNCH15', saved: '$20.25 USD' }.
+ * Null when no code was used. The webhook payload carries only the promotion
+ * code's id, so the code text costs one lookup — best-effort, because a
+ * missing label must never cost the order row or the emails.
+ */
+async function sessionDiscount(env, session) {
+  const promo = (session.discounts ?? []).find((d) => d.promotion_code)?.promotion_code;
+  const off = session.total_details?.amount_discount || 0;
+  if (!promo && !off) return null;
+  let code = '';
+  if (promo) {
+    try {
+      code = typeof promo === 'string'
+        ? (await stripeRequest(env, 'GET', `/promotion_codes/${promo}`)).code
+        : promo.code;
+    } catch (err) {
+      console.error('discount code lookup failed:', err.message);
+      code = typeof promo === 'string' ? promo : '';
+    }
+  }
+  return { code: code || '(coupon)', saved: formatAmount(off, session.currency) };
+}
+
 // --- Multi-kit helpers (DEC-36) --------------------------------------------
 
 const num = (v, fallback) => {
@@ -181,6 +206,14 @@ async function createSession(request, env, cors) {
     // Shipping address + phone, needed to fulfill the physical Founder
     // Edition; countries come from SHIP_COUNTRIES in wrangler.toml.
     'phone_number_collection[enabled]': 'true',
+    // Discount codes (DEC-37): Stripe's own "Add promotion code" field in the
+    // order summary. Codes are created, switched off and expired entirely in
+    // the Stripe Dashboard (Product catalog → Coupons) — nothing here to
+    // change per campaign. Use PERCENT coupons: a fixed-amount coupon has no
+    // MXN amount unless one is set, so peso buyers couldn't redeem it.
+    // Note for the shareable-link phase: Stripe refuses this flag together
+    // with a pre-applied `discounts[]`, so that path must send one or the other.
+    allow_promotion_codes: 'true',
     // return_url (not redirect_on_completion:never) so voucher methods like
     // OXXO stay available; buyer lands on the localized thanks page.
     return_url: `${site}${es ? '/es' : ''}/thanks/?session_id={CHECKOUT_SESSION_ID}`,
@@ -424,6 +457,7 @@ async function handleStripeWebhook(request, env, cors, ctx) {
     };
     order.orderNumber = order.receiptNumber;
     order.tracking = trackUrl(env, order.locale, session.id);
+    order.discount = await sessionDiscount(env, session);
     // Each kit's share of the total, so summing the Amount column still adds
     // up to what was charged.
     const kitAmount = formatAmount(Math.round(session.amount_total / quantity), session.currency);
@@ -560,6 +594,7 @@ async function handleStripeWebhook(request, env, cors, ctx) {
       receiptUrl: null,
       paidAt: null,
       labelUrl: `${new URL(request.url).origin}/label?session_id=${session.id}&key=${env.NOTION_WEBHOOK_KEY}`,
+      discount: await sessionDiscount(env, session),
     };
     const page = await createOrderPage(env, abandonedOrder);
     // Staff heads-up only — the customer is never emailed about abandonment.
