@@ -415,6 +415,18 @@ async function handleStripeWebhook(request, env, cors, ctx) {
   }
   const event = JSON.parse(payload);
 
+  // Custom one-off sales (e.g. Puks before they're on the site): Payment
+  // Links created by hand with metadata tali_kind=custom, which Stripe copies
+  // onto every Checkout Session they spawn. They aren't kit orders — no
+  // Notion rows, no welcome email, no Founders unit claimed, no abandoned
+  // row. Refunds need no guard: with no Notion rows they cancel nothing.
+  if (
+    event.type.startsWith('checkout.session.') &&
+    event.data.object?.metadata?.tali_kind === 'custom'
+  ) {
+    return json({ ignored: 'custom' }, 200, cors);
+  }
+
   if (
     event.type === 'checkout.session.completed' ||
     event.type === 'checkout.session.async_payment_succeeded'
